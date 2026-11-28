@@ -4,7 +4,7 @@ Tài liệu này là bản tổng hợp backlog. Theo yêu cầu của môn họ
 (dùng mẫu `User Story`), gán cho đúng một thành viên và có tiêu chí chấp nhận viết bằng Gherkin.
 Khi nội dung Issue và file này khác nhau thì Issue là bản đúng.
 
-- Trạng thái: bản nháp khởi đầu, cả nhóm cần rà soát và chốt các giả định ở mục 4.
+- Trạng thái: bản cuối (28/11/2026). US-01 đến US-13 là phạm vi ban đầu; US-14, US-15 bổ sung sau góp ý của giảng viên ngày 10/11 (xem `docs/improvements/`).
 - Phần user story viết bằng tiếng Anh theo mẫu của handbook; phần ghi chú cho nhóm viết bằng tiếng Việt.
 
 ## 1. Vai trò người dùng
@@ -31,6 +31,9 @@ Các quy tắc dưới đây là **giả định ban đầu**. Những chỗ đ�
 | BR-07 | Chỉ đăng ký và hủy môn được trong thời gian mở đăng ký của học kỳ. |
 | BR-08 | Hàng chờ theo thứ tự vào trước ra trước. Khi có chỗ trống, người đứng đầu được xếp vào lớp nếu vẫn thỏa BR-01, BR-03, BR-04; nếu không thỏa thì bị bỏ qua và xét người kế tiếp. |
 | BR-09 | Sinh viên không đăng ký lại môn đã đạt (cần chốt: có cho học cải thiện không). |
+| BR-10 | Gợi ý thời khóa biểu chỉ đọc dữ liệu, không giữ chỗ. Sinh viên vẫn đăng ký từng lớp và mọi quy tắc ở trên vẫn áp dụng. |
+| BR-11 | Chỉ đổi được sang lớp khác **của cùng môn, cùng học kỳ**. Việc đổi diễn ra trong một giao dịch: hoặc đổi xong trọn vẹn, hoặc không thay đổi gì; sinh viên không bao giờ mất chỗ cũ khi chưa có chỗ mới. |
+| BR-12 | Khi có yêu cầu đổi ngược chiều đang chờ thì ưu tiên đổi chéo (ai gửi trước xét trước); không có thì chuyển thẳng nếu lớp mới còn chỗ; không thì lưu yêu cầu chờ. |
 
 ## 3. Danh sách user story
 
@@ -49,6 +52,8 @@ Các quy tắc dưới đây là **giả định ban đầu**. Những chỗ đ�
 | US-11 | Weekly Schedule Builder | Student | M1 | M2 |
 | US-12 | Manage Courses and Sections | Admin | M3 | M1 |
 | US-13 | Manage Prerequisite Relationships | Admin | M2 | M4 |
+| US-14 | Automatic Timetable Suggestions | Student | M2 | M3 (review) |
+| US-15 | Safe Section Swap | Student | M2 | M3 (review) |
 
 M4 không giữ user story nào làm chính. Công việc của M4 (kế hoạch test, Playwright, stress test, Docker, CI) được tạo thành Issue loại `Task`, mỗi task liên kết tới user story mà nó kiểm thử.
 
@@ -430,6 +435,95 @@ Scenario: Remove a prerequisite
   Given "CS301" requires "CS201"
   When the admin sends DELETE to "/api/v1/courses/{CS301}/prerequisites/{CS201}"
   Then response code should be 204 No Content
+```
+
+## US-14: Automatic Timetable Suggestions
+
+**As a** student,
+**I want** to pick the courses I plan to take and get ranked, clash-free timetables,
+**So that** I do not have to try every combination of sections by hand.
+
+Bổ sung sau góp ý ngày 10/11. Thiết kế và thuật toán: `docs/improvements/01-schedule-suggestions.md`, `docs/adr/0006-schedule-suggestions-backtracking.md`.
+
+```gherkin
+Scenario: Skip sections that clash with current enrolments
+  Given student "std_402" has passed "CS101" and is enrolled in "MA101-01" (Monday, periods 1-3)
+  When the student sends POST to "/api/v1/schedule-suggestions" with courses "CS201" and "PE101"
+  Then response code should be 200 OK
+  And no suggestion contains section "CS201-01" (Monday, periods 2-4)
+  And every suggestion keeps "MA101-01" in the weekly timetable
+
+Scenario: Rank suggestions by a preferred free day
+  Given student "std_500" has no enrolment this semester
+  When the student asks for suggestions for "CS101" and wants Tuesday free
+  Then the first suggestion is "CS101-02" (Friday)
+  And the suggestion with "CS101-01" (Tuesday) lists Tuesday as a busy free day
+
+Scenario: Avoid afternoon classes
+  Given student "std_500" has no enrolment this semester
+  When the student asks for suggestions for "CS101" and chooses to avoid afternoon classes
+  Then the first suggestion is "CS101-02" (periods 1-3)
+  And the suggestion with "CS101-01" (periods 7-9) counts 1 afternoon session
+
+Scenario: Explain why a course is left out
+  Given section "PE101-01" is full
+  When student "std_402" asks for suggestions for "CS101", "CS301", "PE101" and "MA101"
+  Then the courses have statuses "COURSE_ALREADY_PASSED", "PREREQUISITE_NOT_MET", "NO_AVAILABLE_SECTION" and "ALREADY_ENROLLED"
+  And the list of suggestions is empty
+
+Scenario: Register a whole suggestion
+  Given the student is viewing suggestion 1
+  When the student confirms "Đăng ký phương án này"
+  Then each section is registered with POST "/api/v1/registrations"
+  And a section that can no longer be registered shows its own error while the others stay registered
+```
+
+## US-15: Safe Section Swap
+
+**As a** student,
+**I want** to move to another section of a course I am already taking without ever losing my seat,
+**So that** I can fix my timetable even when both sections are full.
+
+Bổ sung sau góp ý ngày 10/11. Thiết kế: `docs/improvements/02-section-swap.md`, `docs/adr/0007-safe-section-swap.md`.
+
+```gherkin
+Scenario: Move straight to a section with free seats
+  Given student "std_402" is enrolled in "CS201-03" and "CS201-02" has free seats
+  When the student sends POST to "/api/v1/swap-requests" with target section "CS201-02"
+  Then response code should be 201 Created with outcome "MOVED"
+  And the student is enrolled in "CS201-02" and no longer in "CS201-03"
+  And the first eligible student on the waitlist of "CS201-03" is promoted
+
+Scenario: Keep the current seat while the target section is full
+  Given "std_101" is in full section "CS201-02" and "std_102" is in full section "CS201-03"
+  When "std_101" asks to swap to "CS201-03"
+  Then the outcome is "PENDING"
+  And "std_101" is still enrolled in "CS201-02"
+
+Scenario: Swap with a student waiting in the opposite direction
+  Given the request of "std_101" from "CS201-02" to "CS201-03" is open
+  When "std_102" asks to swap from "CS201-03" to "CS201-02"
+  Then the outcome is "SWAPPED"
+  And "std_101" is in "CS201-03" and "std_102" is in "CS201-02"
+  And the enrolled counts of both sections do not change
+
+Scenario: Reject a target section that clashes with another enrolment
+  Given student "std_402" is enrolled in "MA101-01" (Monday, periods 1-3) and "CS201-03"
+  When the student asks to swap to "CS201-01" (Monday, periods 2-4)
+  Then response code should be 409 Conflict with code "SCHEDULE_CLASH"
+  And the response lists "MA101-01" as the clashing section
+
+Scenario: Twenty students swap at the same time
+  Given 10 students are in full section "CS201-02" and 10 students are in full section "CS201-03"
+  When all 20 students ask to swap to the other section at the same time
+  Then all 20 requests are completed
+  And each section still has exactly 10 enrolled students
+
+Scenario: Cancel an open request
+  Given the student has an open swap request
+  When the student sends DELETE to "/api/v1/swap-requests/{id}"
+  Then response code should be 204 No Content
+  And cancelling it again returns 409 Conflict with code "SWAP_REQUEST_NOT_OPEN"
 ```
 
 ---

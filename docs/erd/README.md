@@ -2,7 +2,7 @@
 
 - Người phụ trách: Tăng Hoàng Phúc (M3 - Database, Auth & Security)
 - Người review: Lê Trung Bảo (M2)
-- Trạng thái: bản nháp khởi đầu, người phụ trách cần rà soát, chỉnh sửa rồi mới đưa cả nhóm review
+- Trạng thái: bản cuối (28/11/2026), khớp các migration `001_init.sql`, `002_sessions.sql`, `003_swap_requests.sql`
 - Hệ quản trị: PostgreSQL 16
 
 Bản ERD xuất ra PDF để nộp lưu cùng thư mục này (`erd.pdf`). Sơ đồ dưới đây là bản nguồn, GitHub hiển thị trực tiếp.
@@ -23,6 +23,11 @@ erDiagram
     SECTIONS ||--|{ SECTION_SLOTS : "hoc vao"
     SECTIONS ||--o{ ENROLMENTS : "co"
     SECTIONS ||--o{ WAITLIST_ENTRIES : "co"
+    USERS ||--o{ SESSIONS : "dang nhap"
+    STUDENTS ||--o{ SWAP_REQUESTS : "xin doi lop"
+    SECTIONS ||--o{ SWAP_REQUESTS : "tu lop"
+    SECTIONS ||--o{ SWAP_REQUESTS : "sang lop"
+    SWAP_REQUESTS |o--o| SWAP_REQUESTS : "ghep cap"
 
     USERS {
         bigint id PK
@@ -97,6 +102,23 @@ erDiagram
         numeric grade
         boolean passed
     }
+    SESSIONS {
+        varchar id PK
+        bigint user_id FK
+        timestamptz created_at
+        timestamptz expires_at
+    }
+    SWAP_REQUESTS {
+        bigint id PK
+        bigint student_id FK
+        bigint from_section_id FK
+        bigint to_section_id FK
+        varchar status
+        varchar outcome
+        bigint partner_request_id FK
+        timestamptz created_at
+        timestamptz resolved_at
+    }
 ```
 
 ## 2. Mô tả bảng
@@ -113,6 +135,8 @@ erDiagram
 | `enrolments` | Đăng ký | `status` là `ENROLLED` hoặc `DROPPED` |
 | `waitlist_entries` | Hàng chờ | `status` là `WAITING`, `PROMOTED`, `SKIPPED`, `CANCELLED`; thứ tự theo `created_at`, rồi `id` |
 | `completed_courses` | Kết quả học | Dữ liệu mẫu nạp sẵn, dùng để kiểm tra tiên quyết |
+| `sessions` | Phiên đăng nhập (migration 002) | `id` là **bản băm SHA-256** của mã trong cookie `sid`; hết hạn sau 24 giờ |
+| `swap_requests` | Yêu cầu đổi lớp (migration 003, US-15) | `status` là `OPEN`, `COMPLETED`, `CANCELLED`; `outcome` là `MOVED` hoặc `SWAPPED` khi hoàn tất; `partner_request_id` trỏ tới yêu cầu được ghép khi đổi chéo |
 
 ## 3. Ràng buộc
 
@@ -127,6 +151,9 @@ erDiagram
 | `enrolments` | Chỉ mục duy nhất trên `(student_id, section_id)` với điều kiện `status = 'ENROLLED'` | Không đăng ký một lớp hai lần |
 | `waitlist_entries` | Chỉ mục duy nhất trên `(student_id, section_id)` với điều kiện `status = 'WAITING'` | Không vào một hàng chờ hai lần |
 | `completed_courses` | `CHECK (grade BETWEEN 0 AND 10)` | Điểm hợp lệ |
+| `swap_requests` | `CHECK (from_section_id <> to_section_id)` | Không xin đổi sang chính lớp đang học |
+| `swap_requests` | `CHECK ((status = 'COMPLETED') = (outcome IS NOT NULL))` | Yêu cầu hoàn tất thì phải ghi cách hoàn tất, và ngược lại |
+| `swap_requests` | Chỉ mục duy nhất trên `(student_id, from_section_id)` với điều kiện `status = 'OPEN'` | Mỗi lớp đang học chỉ có tối đa một yêu cầu đổi đang chờ |
 
 Hai chỉ mục duy nhất có điều kiện cho phép sinh viên hủy rồi đăng ký lại cùng một lớp mà vẫn giữ được lịch sử.
 
@@ -147,6 +174,8 @@ vì môn và học kỳ nằm ở bảng `sections`. Quy tắc này do backend k
 | `waitlist_entries` | `(section_id, status, created_at)` | Lấy người đứng đầu hàng chờ |
 | `completed_courses` | `(student_id, course_id)` | Kiểm tra tiên quyết |
 | `prerequisites` | `prerequisite_id` | Duyệt đồ thị theo chiều ngược |
+| `sessions` | `user_id`, `expires_at` | Xóa phiên của người dùng, dọn phiên hết hạn |
+| `swap_requests` | `(from_section_id, to_section_id, status, created_at)` | Tìm yêu cầu ngược chiều đang chờ, ai gửi trước xét trước |
 
 ## 5. Xử lý đăng ký đồng thời
 
@@ -162,8 +191,13 @@ Các yêu cầu đến cùng lúc cho một lớp sẽ xếp hàng ở bước 2
 Ràng buộc `enrolled_count <= capacity` là lớp bảo vệ thứ hai: nếu code có lỗi, cơ sở dữ liệu vẫn từ chối.
 
 Khi một sinh viên gửi hai yêu cầu cùng lúc cho hai lớp khác nhau, khóa theo lớp là chưa đủ để kiểm tra trùng lịch và tín chỉ.
-Cần khóa thêm dòng của sinh viên (`SELECT ... FROM students WHERE id = $1 FOR UPDATE`) ở đầu transaction.
-Luôn khóa theo một thứ tự cố định (sinh viên trước, lớp sau) để tránh khóa chết.
+Cần khóa thêm dòng của sinh viên (`SELECT ... FROM students WHERE id = $1 FOR UPDATE`).
+Luôn khóa theo một thứ tự cố định để tránh khóa chết. Cách đã cài đặt (`lockSection`, `lockStudent` trong
+`backend/src/registration/enrolment.repository.ts`): **lớp trước, sinh viên sau**, dùng chung cho đăng ký, hủy môn,
+đôn hàng chờ và đổi lớp. Đổi lớp cần khóa hai lớp thì khóa theo **id tăng dần**.
+
+Lý do và số liệu so sánh với cách không khóa và mức `SERIALIZABLE`: `docs/adr/0003-row-locking-for-update.md`,
+`docs/improvements/06-lock-comparison.md`.
 
 ## 6. Dữ liệu mẫu cần có
 
@@ -181,3 +215,4 @@ Luôn khóa theo một thứ tự cố định (sinh viên trước, lớp sau) 
 3. Migration là các file SQL đánh số trong `backend/db/migrations/`, chạy theo thứ tự tên file.
 4. Chưa có bảng lịch sử thao tác; trạng thái `DROPPED`, `PROMOTED`, `SKIPPED` đủ để đối chiếu khi demo.
 5. Giới hạn tín chỉ đặt theo học kỳ (cột `semesters.max_credits`, mặc định 24).
+6. Đổi lớp (US-15) lưu trong bảng riêng `swap_requests` thay vì thêm trạng thái vào `enrolments`: khi đổi chỉ cập nhật `section_id` của dòng đăng ký, còn lịch sử xin đổi nằm ở `swap_requests`.
