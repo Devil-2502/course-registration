@@ -2,6 +2,8 @@
 
 Đồ án cuối kỳ môn Công nghệ Phần mềm (502045) - Đề tài 6.
 
+**Demo trực tuyến:** https://course-registration-letrungbao.onrender.com — tài khoản mẫu `std_402@student.edu.vn` / `Password@123`. Bản miễn phí nên lần mở đầu tiên có thể mất khoảng 1 phút để server khởi động.
+
 Hệ thống cho phép sinh viên tìm môn học, đăng ký lớp học phần và xem thời khóa biểu tuần.
 Mỗi lần đăng ký, hệ thống tự kiểm tra môn tiên quyết, trùng lịch, giới hạn tín chỉ và số chỗ còn lại;
 khi lớp đã đầy, sinh viên có thể vào hàng chờ và được tự động xếp vào lớp khi có người hủy.
